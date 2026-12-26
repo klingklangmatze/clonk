@@ -2,9 +2,9 @@
 
 **A seven-voice drum synthesizer for Max for Live, by kkm.**
 
-Kick, Snare, Perc, Tom, Closed Hat, Open Hat and Cymbal in one device, every sound synthesized. Clonk runs the PERC engine of the open Polyend Tracker Community Edition firmware inside Ableton Live.
+> **Built on PERC**, the drum synth engine from the Polyend Tracker. Clonk is an independent project and is not made, endorsed or supported by Polyend.
 
-Clonk is free. It is an independent project and is not made, endorsed or supported by Polyend.
+Kick, Snare, Perc, Tom, Closed Hat, Open Hat and Cymbal in one device, every sound synthesized. Clonk brings PERC into Ableton Live and adds its own interface, presets, macros and modulation. It is free.
 
 ## Download
 
@@ -42,6 +42,13 @@ The [manual](docs/MANUAL.md) explains the controls.
 | [`LICENSES/`](LICENSES) | all license texts |
 
 `SHA256SUMS.txt` lists the checksums of the finished files.
+
+## Thanks
+
+- **[Polyend](https://polyend.com)**, for creating PERC, opening the Tracker firmware as the [Community Edition](https://github.com/polyend/tracker-ce) and allowing PERC to be used in non-commercial projects. Clonk would not exist without it.
+- **The Tracker CE contributors**, for the synth host and the effects.
+- **Emilie Gillet** (Mutable Instruments) and **Wojciech Jakóbczyk**, for the reverb.
+- **The Unicorn and QEMU developers**, for the emulator that runs PERC on your computer.
 
 ## License
 
