@@ -1,0 +1,116 @@
+diff -ru a/unicorn-2.1.1/src/qemu/accel/tcg/cpu-exec.c sim/unicorn-2.1.1/src/qemu/accel/tcg/cpu-exec.c
+--- a/unicorn-2.1.1/src/qemu/accel/tcg/cpu-exec.c	2024-09-26 11:55:35.000000000 +0000
++++ sim/unicorn-2.1.1/src/qemu/accel/tcg/cpu-exec.c	2026-12-23 19:06:50.628096011 +0000
+@@ -57,6 +57,11 @@
+ 
+     UC_TRACE_START(UC_TRACE_TB_EXEC);
+     tb_exec_lock(cpu->uc);
++#ifdef UC_JIT_SIM
++    if (!thread_executable()) {
++        uc_jit_sim_fault("executing generated code while the thread is writable");
++    }
++#endif
+     ret = tcg_qemu_tb_exec(env, tb_ptr);
+     if (cpu->uc->nested_level == 1) {
+         // Only unlock (allow writing to JIT area) if we are the outmost uc_emu_start
+diff -ru a/unicorn-2.1.1/src/qemu/accel/tcg/translate-all.c sim/unicorn-2.1.1/src/qemu/accel/tcg/translate-all.c
+--- a/unicorn-2.1.1/src/qemu/accel/tcg/translate-all.c	2024-09-26 11:55:35.000000000 +0000
++++ sim/unicorn-2.1.1/src/qemu/accel/tcg/translate-all.c	2026-12-23 19:06:50.628009554 +0000
+@@ -1706,9 +1706,14 @@
+     int gen_code_size, search_size, max_insns;
+ 
+     assert_memory_lock();
+-#ifdef HAVE_PTHREAD_JIT_PROTECT
++#if defined(HAVE_PTHREAD_JIT_PROTECT) || defined(UC_JIT_SIM)
+     tb_exec_unlock(cpu->uc);
+ #endif
++#ifdef UC_JIT_SIM
++    if (!thread_writeable()) {
++        uc_jit_sim_fault("code generation while the thread is executable");
++    }
++#endif
+     phys_pc = get_page_addr_code(env, pc);
+ 
+     if (phys_pc == -1) {
+@@ -2172,7 +2177,7 @@
+ }
+ 
+ 
+-#if defined(__APPLE__) && defined(HAVE_PTHREAD_JIT_PROTECT) && defined(HAVE_SPRR) && (defined(__arm__) || defined(__aarch64__))
++#if defined(UC_APPLE_JIT)
+ static bool tb_exec_is_locked(struct uc_struct *uc)
+ {
+     return uc->current_executable;
+diff -ru a/unicorn-2.1.1/src/qemu/include/tcg/tcg-apple-jit.h sim/unicorn-2.1.1/src/qemu/include/tcg/tcg-apple-jit.h
+--- a/unicorn-2.1.1/src/qemu/include/tcg/tcg-apple-jit.h	2024-09-26 11:55:35.000000000 +0000
++++ sim/unicorn-2.1.1/src/qemu/include/tcg/tcg-apple-jit.h	2026-12-23 19:06:50.627538171 +0000
+@@ -26,6 +26,7 @@
+ #define TCG_APPLE_JIT_H
+ 
+ #if defined(__APPLE__) && defined(HAVE_PTHREAD_JIT_PROTECT) && defined(HAVE_SPRR) && (defined(__arm__) || defined(__aarch64__))
++#define UC_APPLE_JIT 1
+ 
+ /* write protect enable = write disable */
+ static inline void jit_write_protect(int enabled)
+@@ -85,6 +86,41 @@
+ }                                                       \
+ 
+ 
++#elif defined(UC_JIT_SIM)
++/* Test build: emulates the per-thread JIT write protection of Apple Silicon. Executing generated code
++   while the thread is writable, or writing code while it is executable, calls uc_jit_sim_fault(). */
++#define UC_APPLE_JIT 1
++#include <stdbool.h>
++extern __thread int uc_jit_sim_executable;
++void uc_jit_sim_fault(const char *what);
++static inline void jit_write_protect(int enabled)
++{
++    uc_jit_sim_executable = enabled ? 1 : 0;
++}
++__attribute__((unused)) static inline bool thread_executable(void)
++{
++    return uc_jit_sim_executable == 1;
++}
++__attribute__((unused)) static inline bool thread_writeable(void)
++{
++    return uc_jit_sim_executable == 0;
++}
++#define JIT_CALLBACK_GUARD(x)                       \
++{                                                   \
++    bool executable = uc->current_executable;       \
++    x;                                              \
++    if (executable != thread_executable()) {        \
++        jit_write_protect(executable);              \
++    }                                               \
++}
++#define JIT_CALLBACK_GUARD_VAR(var, x)                  \
++{                                                       \
++    bool executable = uc->current_executable;           \
++    var = x;                                            \
++    if (executable != thread_executable()) {            \
++        jit_write_protect(executable);                  \
++    }                                                   \
++}
+ #else /* defined(__aarch64__) && defined(CONFIG_DARWIN) */
+ 
+ static inline void jit_write_protect(int enabled)
+diff -ru a/unicorn-2.1.1/src/uc.c sim/unicorn-2.1.1/src/uc.c
+--- a/unicorn-2.1.1/src/uc.c	2024-09-26 11:55:39.000000000 +0000
++++ sim/unicorn-2.1.1/src/uc.c	2026-12-23 19:06:50.628228449 +0000
+@@ -31,12 +31,14 @@
+ #include "qemu/include/qemu/queue.h"
+ #include "qemu-common.h"
+ 
++#ifdef UC_JIT_SIM
++__thread int uc_jit_sim_executable = 1;
++#endif
+ static void clear_deleted_hooks(uc_engine *uc);
+ static uc_err uc_snapshot(uc_engine *uc);
+ static uc_err uc_restore_latest_snapshot(uc_engine *uc);
+ 
+-#if defined(__APPLE__) && defined(HAVE_PTHREAD_JIT_PROTECT) &&                 \
+-    defined(HAVE_SPRR) && (defined(__arm__) || defined(__aarch64__))
++#if defined(UC_APPLE_JIT)
+ static void save_jit_state(uc_engine *uc)
+ {
+     if (!uc->nested) {

@@ -1,0 +1,447 @@
+diff --git a/core/source/Ptr32.h b/core/source/Ptr32.h
+new file mode 100644
+index 0000000..fea828e
+--- /dev/null
++++ b/core/source/Ptr32.h
+@@ -0,0 +1,79 @@
++// Desktop (64-bit host) only: a pointer stored in 32 bits, so that firmware structs that are written
++// to the SD card byte for byte keep the Cortex-M7 layout (pointer = 4 bytes, struct align 4).
++//
++// strInstrument::strSampleBankSlot::address is the only pointer inside a disk-format struct
++// (project.mt, patterns, configs are pointer-free; checked with clang -fdump-record-layouts for
++// thumbv7em vs x86_64/arm64). On a 64-bit host the raw pointer made strInstrument 392 bytes
++// (align 8) instead of 372, so .pti files written on the desktop did not match the hardware format
++// and hardware .pti files failed instrumentFileValidation.
++//
++// Value: byte offset to a fixed anchor (the firmware's sample memory array) + 1, 0 = nullptr, so
++// zero-initialised / memset structs still hold nullptr. Every sample address the firmware assigns
++// points into externalRamSampleMemory (sample pool, sample-editor buffers), which lies in this
++// image; any address within +-2 GiB of it round-trips exactly.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++
++extern int16_t externalRamSampleMemory[];
++
++namespace ce
++{
++template <typename T> struct Ptr32
++{
++    int32_t v; // trivially copyable, no default member initialiser (aggregate/zero init stays valid)
++
++    Ptr32() = default;
++    constexpr Ptr32(std::nullptr_t) : v(0) {}
++    Ptr32(T* p) { set(p); }
++    Ptr32& operator=(T* p)
++    {
++        set(p);
++        return *this;
++    }
++    Ptr32& operator=(std::nullptr_t)
++    {
++        v = 0;
++        return *this;
++    }
++    operator T*() const { return get(); }
++    // C-style casts in the firmware, e.g. (uint8_t*)instrument.sample.address
++    template <typename U> explicit operator U*() const { return reinterpret_cast<U*>(get()); }
++    T* operator->() const { return get(); }
++    Ptr32& operator+=(std::ptrdiff_t n)
++    {
++        set(get() + n);
++        return *this;
++    }
++    Ptr32& operator-=(std::ptrdiff_t n)
++    {
++        set(get() - n);
++        return *this;
++    }
++    T* get() const
++    {
++        return v == 0 ? nullptr
++                      : reinterpret_cast<T*>(reinterpret_cast<char*>(externalRamSampleMemory) + (std::ptrdiff_t)(v - 1));
++    }
++
++  private:
++    void set(T* p)
++    {
++        if (!p)
++        {
++            v = 0;
++            return;
++        }
++        const std::ptrdiff_t d = reinterpret_cast<const char*>(p) - reinterpret_cast<const char*>(externalRamSampleMemory);
++        if (d < (std::ptrdiff_t)INT32_MIN + 1 || d > (std::ptrdiff_t)INT32_MAX - 1)
++        {
++            std::fprintf(stderr, "Ptr32: address %p outside +-2 GiB of the sample memory\n", (const void*)p);
++            std::abort();
++        }
++        v = (int32_t)(d + 1);
++    }
++};
++static_assert(sizeof(Ptr32<int16_t>) == 4 && alignof(Ptr32<int16_t>) == 4, "Ptr32 must have the 32-bit pointer layout");
++} // namespace ce
+diff --git a/core/source/mtStructs.h b/core/source/mtStructs.h
+index 0f49867..340de80 100644
+--- a/core/source/mtStructs.h
++++ b/core/source/mtStructs.h
+@@ -4,6 +4,9 @@
+ #include "config.h"
+ #include "mtEnvelopeGenerator.h"
+ #include <stdint.h>
++#if UINTPTR_MAX != UINT32_MAX
++#include "Ptr32.h" // desktop: keep the Cortex-M7 disk layout of strInstrument (.pti)
++#endif
+ 
+ //=====================================================================
+ //=====================================================================
+@@ -605,7 +608,11 @@ struct strInstrument
+         uint8_t type; //;
+         char file_name[32];
+ 
++#if UINTPTR_MAX == UINT32_MAX
+         int16_t* address;
++#else
++        ce::Ptr32<int16_t> address; // 4 bytes like on the hardware (.pti format), see Ptr32.h
++#endif
+         uint32_t length; // = 0;
+ 
+         uint16_t wavetable_window_size; // = 2048;
+@@ -731,9 +738,9 @@ struct strInstrument
+         }
+     }
+ };
+-#if UINTPTR_MAX == UINT32_MAX
++// .pti disk format: identical on the hardware and on 64-bit desktop hosts (Ptr32.h)
+ static_assert(sizeof(strInstrument) == 372, "strInstrument size must remain 372 bytes");
+-#endif // Desktop runtime layout is not a disk format.
++static_assert(alignof(strInstrument) == 4, "strInstrument alignment must remain 4 (disk format)");
+ 
+ //----------------------------------------------------------------------------------
+ const strInstrument defaultInstrumentParams = {
+diff --git a/synth/source/SynthImpl.cpp b/synth/source/SynthImpl.cpp
+index 5143051..8bca883 100644
+--- a/synth/source/SynthImpl.cpp
++++ b/synth/source/SynthImpl.cpp
+@@ -24,8 +24,11 @@
+ 
+ // Using shared_ptr extensively in the audio thread,
+ // don't want them to use locks
++// desktop port: the check is libstdc++-specific; libc++ (macOS) shared_ptr uses lock-free atomics.
++#ifdef __GLIBCXX__
+ static_assert(__gnu_cxx::__default_lock_policy == __gnu_cxx::_S_single ||
+               __gnu_cxx::__default_lock_policy == __gnu_cxx::_S_atomic);
++#endif
+ 
+ namespace polysynth
+ {
+diff --git a/synth/source/synths/PsynEmu.h b/synth/source/synths/PsynEmu.h
+new file mode 100644
+index 0000000..037853e
+--- /dev/null
++++ b/synth/source/synths/PsynEmu.h
+@@ -0,0 +1,52 @@
++// Desktop port: execution of the unmodified Cortex-M7 .psyn factory plugins in a CPU emulator.
++//
++// On the Tracker the loader copies a .psyn image into external SDRAM, relocates it and calls into
++// the Thumb-2 code directly. On a desktop CPU that code cannot run natively. The desktop loader
++// does exactly the same loading/relocation into the same memory pool, but relocates for the
++// 32-bit guest address the pool has inside an ARMv7E-M (Cortex-M7, FPv5) emulator, and calls the
++// plugin through host-side thunks. The plugin binaries are neither modified nor decompiled; they
++// are executed instruction by instruction, as on the hardware.
++//
++// The implementation (source/psyn/PsynEmu.cpp) uses the Unicorn engine. Interface only here, so
++// the synth library does not depend on Unicorn headers.
++#pragma once
++#include "PolySynth/psyn_plugin.h"
++#include <cstddef>
++#include <cstdint>
++
++namespace psynemu
++{
++// True when the emulator is linked in and could be initialised.
++bool available();
++
++// Called once by the loader when its memory pool is known. `poolBase/poolSize` must cover every
++// memory a plugin can see (arena with images, slot allocations, synth sample pool).
++bool init(const PsynHostApi* hostApi, void* poolBase, size_t poolSize);
++
++// Guest (32-bit) address of a host pointer inside the pool, 0 if outside.
++uint32_t guestAddress(const void* hostPtr);
++
++// Notify that code in the pool changed (new image loaded / unloaded): every emulator context
++// drops its translated code before the next call.
++void invalidateCode();
++
++// Run psyn_plugin_entry and the .init_array constructors of a freshly relocated image.
++// Returns a host-callable PsynPluginApi (thunks into the emulator) or nullptr.
++const PsynPluginApi* startPlugin(int pluginIndex,
++                                 uint32_t guestEntry,
++                                 const uint32_t* guestInitArray,
++                                 uint32_t initCount,
++                                 uint16_t headerFlags,
++                                 const char* codeName);
++
++// Statistics for diagnostics.
++struct Stats
++{
++    uint64_t guestCalls = 0;
++    uint64_t hostCallbacks = 0;
++    uint64_t faults = 0;
++    int contexts = 0;
++};
++Stats stats();
++const char* lastError();
++} // namespace psynemu
+diff --git a/synth/source/synths/PsynLoader.cpp b/synth/source/synths/PsynLoader.cpp
+index bdfc2cd..fbfbbcd 100644
+--- a/synth/source/synths/PsynLoader.cpp
++++ b/synth/source/synths/PsynLoader.cpp
+@@ -18,6 +18,12 @@
+ #include <string>
+ #include <vector>
+ 
++#if !(defined(__arm__) && !defined(__aarch64__))
++#include "PsynEmu.h"
++// core/synth/Synth.cpp: the firmware's psyn RAM pool (arena + synth sample pool)
++extern "C" bool ce_desktop_psyn_pool(void** base, size_t* size);
++#endif
++
+ namespace polysynth
+ {
+ 
+@@ -413,6 +419,9 @@ void syncInstructionCache([[maybe_unused]] void* addr, [[maybe_unused]] size_t s
+ 
+ void unloadPluginImage(PluginRecord& rec)
+ {
++#if !(defined(__arm__) && !defined(__aarch64__))
++    psynemu::invalidateCode();
++#endif
+     if (rec.imageBase != nullptr)
+     {
+         s_arena.free(rec.imageBase);
+@@ -1199,8 +1208,13 @@ const PsynPluginApi* ensurePluginLoaded(PluginRecord& rec)
+         return nullptr;
+     }
+ #if !(defined(__arm__) && !defined(__aarch64__))
+-    // Desktop port: .psyn images are Cortex-M7 Thumb-2 machine code and cannot run on the host CPU.
+-    return nullptr;
++    // Desktop port: .psyn images are Cortex-M7 Thumb-2 machine code. They are loaded and relocated
++    // exactly as below, but for the guest address of the pool inside the Cortex-M7 emulator
++    // (PsynEmu.h), and executed there.
++    if (!psynemu::available())
++    {
++        return nullptr;
++    }
+ #endif
+ 
+     size_t loadedSize =
+@@ -1254,7 +1268,16 @@ const PsynPluginApi* ensurePluginLoaded(PluginRecord& rec)
+     }
+ 
+     // Apply relocations in buffered chunks
++#if !(defined(__arm__) && !defined(__aarch64__))
++    uintptr_t baseAddr = psynemu::guestAddress(imageBase);
++    if (baseAddr == 0)
++    {
++        s_arena.free(imageBase);
++        return nullptr;
++    }
++#else
+     uintptr_t baseAddr = reinterpret_cast<uintptr_t>(imageBase);
++#endif
+     uint32_t relocsRemaining = rec.header.reloc_count;
+     uint32_t relocBuf[64];
+     size_t bufPos = 0;
+@@ -1328,6 +1351,47 @@ const PsynPluginApi* ensurePluginLoaded(PluginRecord& rec)
+     // Flush D-Cache and invalidate I-Cache before executing code in SDRAM
+     syncInstructionCache(imageBase, totalMemSize);
+ 
++#if !(defined(__arm__) && !defined(__aarch64__))
++    {
++        ScopedPluginContext pluginScope(&rec);
++        const uint32_t* initTable = nullptr;
++        uint32_t initCount = 0;
++        if (rec.header.init_array_count > 0 &&
++            rec.header.init_array_offset + rec.header.init_array_count * 4u <= loadedSize)
++        {
++            initTable = reinterpret_cast<const uint32_t*>(imageBase + rec.header.init_array_offset);
++            initCount = rec.header.init_array_count;
++        }
++        const PsynPluginApi* api = psynemu::startPlugin(rec.index,
++                                                        static_cast<uint32_t>(baseAddr + rec.header.entry_offset),
++                                                        initTable,
++                                                        initCount,
++                                                        rec.header.flags,
++                                                        rec.header.code_name);
++        if (api == nullptr)
++        {
++            s_arena.free(imageBase);
++            s_arena.freeAllOwnedBy(rec.index);
++            return nullptr;
++        }
++        rec.imageBase = imageBase;
++        rec.imageSize = totalMemSize;
++        rec.pluginApi = api;
++        rec.contentHash = payloadHash;
++        rec.hasContentHash = true;
++        if (rec.metadataPrimedOnce && api->create_metadata != nullptr)
++        {
++            Patch::Metadata dummyMeta{};
++            MetaBuilderContext dummyCtx{
++                .metadata = &dummyMeta,
++                .pluginIdx = rec.index,
++            };
++            api->create_metadata(nullptr, &dummyCtx);
++        }
++        return api;
++    }
++#endif
++
+     {
+         ScopedPluginContext pluginScope(&rec);
+ 
+@@ -2065,12 +2129,15 @@ void PsynLoader::scanAndRegister(FileSystem& synthsFs,
+ {
+     s_synthsFs = &synthsFs;
+ #if !(defined(__arm__) && !defined(__aarch64__))
+-    // Desktop port: .psyn images are Cortex-M7 machine code. Registering them would list engines
+-    // that cannot play and could replace a natively compiled engine with the same type id.
+-    (void)registry;
+-    (void)largeBuffersAlloc;
+-    (void)isWaveDevice;
+-    return;
++    // Desktop port: the Cortex-M7 images run in the emulator (PsynEmu.h). Without it, nothing is
++    // registered (an engine that cannot play must not appear).
++    if (!psynemu::available())
++    {
++        (void)registry;
++        (void)largeBuffersAlloc;
++        (void)isWaveDevice;
++        return;
++    }
+ #endif
+ 
+     if (!s_arena.isInitialized() && largeBuffersAlloc)
+@@ -2081,6 +2148,16 @@ void PsynLoader::scanAndRegister(FileSystem& synthsFs,
+             s_arena.init(poolMem, kArenaSize);
+         }
+     }
++#if !(defined(__arm__) && !defined(__aarch64__))
++    {
++        void* poolBase = nullptr;
++        size_t poolSize = 0;
++        if (!ce_desktop_psyn_pool(&poolBase, &poolSize) || !psynemu::init(&s_hostApi, poolBase, poolSize))
++        {
++            return;
++        }
++    }
++#endif
+ 
+     // Ensure /Synths folder exists on SD card
+     synthsFs.createFolder("");
+@@ -2127,6 +2204,26 @@ void PsynLoader::scanAndRegister(FileSystem& synthsFs,
+         hdr.display_name[sizeof(hdr.display_name) - 1] = '\0';
+         hdr.patch_folder[sizeof(hdr.patch_folder) - 1] = '\0';
+ 
++#if !(defined(__arm__) && !defined(__aarch64__))
++        // Desktop port: open-source engines (CHIP, OXIDE) are compiled natively from the same source
++        // and registered by registerCustomEngines(); their .psyn is not emulated.
++        {
++            bool native = false;
++            for (std::size_t e = 0; e < getRegisteredSynthEngineCount(); ++e)
++            {
++                const auto* d = getRegisteredSynthEngine(e);
++                if (d && d->createInstrumentType && d->codeName && std::strcmp(d->codeName, hdr.code_name) == 0)
++                {
++                    native = true;
++                }
++            }
++            if (native)
++            {
++                continue;
++            }
++        }
++#endif
++
+         int requestedId = isWaveDevice ? static_cast<int>(hdr.type_id_wave)
+                                        : static_cast<int>(hdr.type_id_play_tracker);
+         int assignedId = requestedId;
+@@ -2214,10 +2311,21 @@ PsynLoader::RescanResult PsynLoader::rescan(FileSystem& synthsFs,
+     RescanResult result{};
+     s_synthsFs = &synthsFs;
+ #if !(defined(__arm__) && !defined(__aarch64__))
+-    (void)registry; // desktop port: see scanAndRegister
+-    (void)largeBuffersAlloc;
+-    (void)isWaveDevice;
+-    return result;
++    if (!psynemu::available()) // desktop port: see scanAndRegister
++    {
++        (void)registry;
++        (void)largeBuffersAlloc;
++        (void)isWaveDevice;
++        return result;
++    }
++    {
++        void* poolBase = nullptr;
++        size_t poolSize = 0;
++        if (!ce_desktop_psyn_pool(&poolBase, &poolSize) || !psynemu::init(&s_hostApi, poolBase, poolSize))
++        {
++            return result;
++        }
++    }
+ #endif
+ 
+     if (!s_arena.isInitialized() && largeBuffersAlloc)
+@@ -2256,6 +2364,23 @@ PsynLoader::RescanResult PsynLoader::rescan(FileSystem& synthsFs,
+         {
+             continue;
+         }
++#if !(defined(__arm__) && !defined(__aarch64__))
++        {
++            bool native = false; // desktop port: natively compiled engines win (see scanAndRegister)
++            for (std::size_t e = 0; e < getRegisteredSynthEngineCount(); ++e)
++            {
++                const auto* d = getRegisteredSynthEngine(e);
++                if (d && d->createInstrumentType && d->codeName && std::strcmp(d->codeName, hdr.code_name) == 0)
++                {
++                    native = true;
++                }
++            }
++            if (native)
++            {
++                continue;
++            }
++        }
++#endif
+ 
+         // Check if this .psyn filename is already registered
+         PluginRecord* existing = nullptr;
+diff --git a/util/3rdparty/tiny/optional.h b/util/3rdparty/tiny/optional.h
+index abebea6..9b3fe0b 100644
+--- a/util/3rdparty/tiny/optional.h
++++ b/util/3rdparty/tiny/optional.h
+@@ -62,10 +62,21 @@ Original repository: https://github.com/Sedeniono/tiny-optional
+ // https://stackoverflow.com/a/66249936
+ #if (defined(__x86_64__) || defined(_M_X64)) /* Is it x64?*/
+   #define TINY_OPTIONAL_x64
++#elif defined(__aarch64__) /* desktop port: Apple Silicon. 48-bit user VA like x64, same sentinels */
++  #define TINY_OPTIONAL_x64
+ #elif (defined(i386) || defined(__i386__) || defined(__i386) || defined(_M_IX86)) /*Is it x86?*/
+   #define TINY_OPTIONAL_x86
+ #endif
+ 
++// desktop port: libc++ (macOS) has no _GLIBCXX_THROW_OR_ABORT; same definition as libstdc++.
++#ifndef _GLIBCXX_THROW_OR_ABORT
++  #if defined(__cpp_exceptions)
++    #define _GLIBCXX_THROW_OR_ABORT(_EXC) (throw (_EXC))
++  #else
++    #define _GLIBCXX_THROW_OR_ABORT(_EXC) (__builtin_abort())
++  #endif
++#endif
++
+ #ifdef __cpp_lib_three_way_comparison
+   #define TINY_OPTIONAL_ENABLE_THREEWAY_COMPARISON
+   #if !defined(__clang__) && (defined(__GNUC__) || defined(__GNUG__))

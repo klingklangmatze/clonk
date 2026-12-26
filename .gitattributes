@@ -1,0 +1,9 @@
+* -text
+*.amxd binary
+*.mxe64 binary
+*.psyn binary
+*.patch binary
+*.a binary
+*.gz binary
+engine/firmware/** linguist-vendored
+engine/third_party/** linguist-vendored

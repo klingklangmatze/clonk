@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>English</string>
+	<key>CFBundleExecutable</key><string>percsynth3~</string>
+	<key>CFBundleIdentifier</key><string>local.percsynth.percsynth3-tilde</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>percsynth3~</string>
+	<key>CFBundlePackageType</key><string>iLaX</string>
+	<key>CFBundleSignature</key><string>max2</string>
+	<key>CFBundleVersion</key><string>@VERSION@</string>
+	<key>CFBundleShortVersionString</key><string>@SHORTVERSION@</string>
+	<key>LSMinimumSystemVersion</key><string>11.0</string>
+	<key>NSHumanReadableCopyright</key><string>percsynth~ (GPLv2) with Tracker CE components (MIT), Unicorn (GPLv2) and PERC.psyn (Polyend, proprietary, free non-commercial redistribution), see LICENSES</string>
+	<key>CSResourcesFileMapped</key><true/>
+</dict>
+</plist>

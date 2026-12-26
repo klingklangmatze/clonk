@@ -1,0 +1,21 @@
+name: Problem report
+description: Something does not work as expected
+body:
+  - type: markdown
+    attributes:
+      value: If macOS blocks the audio engine, please read docs/MACOS-SECURITY.md first.
+  - type: input
+    id: system
+    attributes: {label: System, placeholder: "macOS 26.1 on M2, or Windows 11"}
+    validations: {required: true}
+  - type: input
+    id: live
+    attributes: {label: Ableton Live and Max version, placeholder: "Live 12.3, Max 9.0.8"}
+    validations: {required: true}
+  - type: textarea
+    id: steps
+    attributes: {label: "What did you do, and what happened?"}
+    validations: {required: true}
+  - type: textarea
+    id: console
+    attributes: {label: Text from the Max window, render: text}

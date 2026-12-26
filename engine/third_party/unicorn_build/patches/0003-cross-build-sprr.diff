@@ -1,0 +1,12 @@
+--- a/unicorn-2.1.1/src/qemu/configure	2026-12-23 19:56:08.519481494 +0000
++++ b/unicorn-2.1.1/src/qemu/configure	2026-12-23 19:56:08.576590265 +0000
+@@ -2169,6 +2169,9 @@
+       $TMPE
+       if [ $? -eq 0 ]; then
+         have_sprr='yes'
++      elif [ -n "$UC_ASSUME_SPRR" ]; then
++        # cross build for Apple Silicon: the test program cannot run on the build machine
++        have_sprr='yes'
+       else
+         have_sprr='no'
+       fi

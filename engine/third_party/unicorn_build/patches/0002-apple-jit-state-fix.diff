@@ -1,0 +1,103 @@
+diff -ru sim/unicorn-2.1.1/src/qemu/accel/tcg/translate-all.c fix/unicorn-2.1.1/src/qemu/accel/tcg/translate-all.c
+--- sim/unicorn-2.1.1/src/qemu/accel/tcg/translate-all.c	2026-12-23 19:06:50.628009554 +0000
++++ fix/unicorn-2.1.1/src/qemu/accel/tcg/translate-all.c	2026-12-23 19:06:50.647711815 +0000
+@@ -2185,14 +2185,12 @@
+ 
+ static void tb_exec_change(struct uc_struct *uc, bool executable)
+ {
+-    assert(uc->current_executable == thread_executable());
+-    if (uc->current_executable != executable) {
++    /* The JIT write protection is per thread and other code on the thread (a nested uc_emu_start, a
++       hook, another Unicorn engine) can change it: check the real state, not the cached one. */
++    if (thread_executable() != executable) {
+         jit_write_protect(executable);
+-        uc->current_executable = executable;
+-        assert(
+-            executable == thread_executable()
+-        );
+     }
++    uc->current_executable = executable;
+ }
+ #else /* not needed on non-Darwin platforms */
+ static bool tb_exec_is_locked(struct uc_struct *uc)
+diff -ru sim/unicorn-2.1.1/src/qemu/include/tcg/tcg-apple-jit.h fix/unicorn-2.1.1/src/qemu/include/tcg/tcg-apple-jit.h
+--- sim/unicorn-2.1.1/src/qemu/include/tcg/tcg-apple-jit.h	2026-12-23 19:06:50.627538171 +0000
++++ fix/unicorn-2.1.1/src/qemu/include/tcg/tcg-apple-jit.h	2026-12-23 19:06:50.647574267 +0000
+@@ -67,22 +67,22 @@
+ #define JIT_CALLBACK_GUARD(x)                       \
+ {                                                   \
+     bool executable = uc->current_executable;       \
+-    assert (executable == thread_executable());     \
+     x;                                              \
+     if (executable != thread_executable()) {        \
+         jit_write_protect(executable);              \
+     }                                               \
++    uc->current_executable = executable;            \
+ }                                                   \
+ 
+ 
+ #define JIT_CALLBACK_GUARD_VAR(var, x)                  \
+ {                                                       \
+     bool executable = uc->current_executable;           \
+-    assert (executable == thread_executable());         \
+     var = x;                                            \
+     if (executable != thread_executable()) {            \
+         jit_write_protect(executable);                  \
+     }                                                   \
++    uc->current_executable = executable;                \
+ }                                                       \
+ 
+ 
+@@ -112,6 +112,7 @@
+     if (executable != thread_executable()) {        \
+         jit_write_protect(executable);              \
+     }                                               \
++    uc->current_executable = executable;            \
+ }
+ #define JIT_CALLBACK_GUARD_VAR(var, x)                  \
+ {                                                       \
+@@ -120,6 +121,7 @@
+     if (executable != thread_executable()) {            \
+         jit_write_protect(executable);                  \
+     }                                                   \
++    uc->current_executable = executable;                \
+ }
+ #else /* defined(__aarch64__) && defined(CONFIG_DARWIN) */
+ 
+diff -ru sim/unicorn-2.1.1/src/uc.c fix/unicorn-2.1.1/src/uc.c
+--- sim/unicorn-2.1.1/src/uc.c	2026-12-23 19:06:50.628228449 +0000
++++ fix/unicorn-2.1.1/src/uc.c	2026-12-23 19:06:50.648110154 +0000
+@@ -53,14 +53,10 @@
+ {
+     assert(uc->nested > 0);
+     if (uc->nested == 1) {
+-        assert(uc->current_executable == thread_executable());
+-        if (uc->current_executable != uc->thread_executable_entry) {
+-            if (uc->thread_executable_entry) {
+-                jit_write_protect(true);
+-            } else {
+-                jit_write_protect(false);
+-            }
++        if (thread_executable() != uc->thread_executable_entry) {
++            jit_write_protect(uc->thread_executable_entry);
+         }
++        uc->current_executable = uc->thread_executable_entry;
+     }
+     uc->nested -= 1;
+ }
+@@ -1131,11 +1127,11 @@
+ UNICORN_EXPORT
+ uc_err uc_emu_stop(uc_engine *uc)
+ {
+-    UC_INIT(uc);
++    if (unlikely(!uc->init_done)) {
++        return UC_ERR_OK;
++    }
+     uc->stop_request = true;
+-    uc_err err = break_translation_loop(uc);
+-    restore_jit_state(uc);
+-    return err;
++    return break_translation_loop(uc);
+ }
+ 
+ // return target index where a memory region at the address exists, or could be

@@ -1,0 +1,4 @@
+f485ea181216664864783ea02dc31322b3311ef67a2e1f8392a6bb4820258715  device/Clonk 1.0.amxd
+288fd35d177758d05f9e387a560f2b30049b50f554cd27df64d2a13f89455009  engine/externals/percsynth3~.mxe64
+52bbbe468f1a66340dd6c659544eb1dcec7a1e254228c6f9baca65211c807003  engine/externals/percsynth3~.mxo/Contents/MacOS/percsynth3~
+265de81d6044251a462ac30d6d36b5008bd80cd382d3edbb9cd0edab3727a26e  engine/resources/Synths/PERC.psyn
